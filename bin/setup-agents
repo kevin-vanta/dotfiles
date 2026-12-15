@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export GIT_TERMINAL_PROMPT=0
+
+dotfiles=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
+tools="$dotfiles/agent-setup"
+source_dir="$HOME/agent-config"
+skills="$HOME/.agents/skills"
+codex="$HOME/.codex"
+repo=${AGENT_CONFIG_REPO:-https://github.com/kevin-vanta/agent-config.git}
+
+link_file() {
+  local src=$1 dest=$2
+  if [[ -L $dest && $(readlink "$dest") == "$src" ]]; then return; fi
+  if [[ -e $dest || -L $dest ]]; then
+    echo "Keeping existing $dest" >&2
+    return
+  fi
+  ln -sT -- "$src" "$dest"
+}
+
+link_shared_files() {
+  local mount=${EFS_MOUNT_POINT:-/efs-mount}
+  [[ $mount == /* && -d $mount ]] || return 0
+  mount=$(realpath "$mount")
+  [[ ! "$mount" -ef "$HOME" ]] || return 0
+  mountpoint -q "$mount" || return 0
+  [[ $(stat -f -c %T "$mount") == nfs ]] || return 0
+  if mkdir -p "$mount/.codex"; then
+    link_file "$mount/.codex/auth.json" "$codex/auth.json"
+  fi
+  if mkdir -p "$mount/docs/plans"; then
+    link_file "$mount/docs" "$HOME/docs"
+    if [[ "$HOME/docs" -ef "$mount/docs" ]]; then
+      link_file "$HOME/docs/plans" "$HOME/plans"
+    fi
+  fi
+}
+
+if [[ $# -gt 1 || (${1:-} != "" && $1 != --update) ]]; then
+  echo "Usage: setup-agents [--update]" >&2
+  exit 2
+fi
+if [[ -L "$codex" || -L "$codex/config.toml" ]]; then
+  echo "Expected a local Codex directory and regular config.toml." >&2
+  exit 1
+fi
+mkdir -p "$codex" "$skills" "$HOME/.local/share"
+link_shared_files
+if [[ ! -d "$source_dir" ]]; then
+  git clone --quiet -- "$repo" "$source_dir"
+elif [[ ${1:-} == --update ]]; then
+  if [[ -n $(git -C "$source_dir" status --porcelain) ]]; then
+    echo "Commit local agent-config changes before updating." >&2
+    exit 1
+  fi
+  git -C "$source_dir" pull --ff-only
+fi
+
+[[ -s "$source_dir/MY_AGENTS.md" && -s "$source_dir/codex/config.template.toml" ]] || {
+  echo "Missing agent-config instructions or template." >&2
+  exit 1
+}
+if [[ ! -d "$tools/node_modules/smol-toml" || "$tools/package-lock.json" -nt "$tools/node_modules/.package-lock.json" ]]; then
+  npm ci --prefix "$tools" --ignore-scripts --no-audit --no-fund
+fi
+flock "$codex/config.toml.lock" node "$tools/merge-config.mts" "$source_dir/codex/config.template.toml" "$codex/config.toml"
+link_file "$source_dir/MY_AGENTS.md" "$HOME/MY_AGENTS.md"
+link_file "$HOME/MY_AGENTS.md" "$codex/AGENTS.md"
+for skill in "$source_dir"/skills/*; do
+  [[ -f "$skill/SKILL.md" ]] || continue
+  link_file "$skill" "$skills/${skill##*/}"
+done
+
+plugins="$HOME/.local/share/cursor-plugins"
+revision=bcb1b6a7e2ff21ce0adcc5810bf5fbfb5879805a
+if [[ ! -d "$plugins" ]]; then
+  git init -q "$plugins"
+  git -C "$plugins" remote add origin https://github.com/cursor/plugins.git
+fi
+if [[ ! -d "$plugins/pstack/skills" ]]; then
+  git -C "$plugins" fetch --depth=1 --filter=blob:none origin "$revision"
+  git -C "$plugins" sparse-checkout set pstack
+  git -C "$plugins" checkout --detach "$revision"
+fi
+for skill in "$plugins"/pstack/skills/*; do
+  [[ -f "$skill/SKILL.md" ]] || continue
+  link_file "$skill" "$skills/${skill##*/}"
+done

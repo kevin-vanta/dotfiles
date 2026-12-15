@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 
 set -eu
 
@@ -30,7 +30,7 @@ UV_CACHE_DIR="$codex_cache_root/uv"
 YARN_CACHE_FOLDER="$codex_cache_root/yarn"
 export PREK_HOME npm_config_cache GOCACHE UV_CACHE_DIR YARN_CACHE_FOLDER
 
-# ~/.codex lives on NFS (EFS-backed home). Codex's sqlite state uses WAL
+# On legacy machines ~/.codex lives on NFS. Codex's sqlite state uses WAL
 # mode, whose locking is unreliable over NFS and corrupts under concurrent
 # multi-worktree access. Give each worktree its own CODEX_HOME on local
 # disk (/workspaces); config/auth stay canonical in ~/.codex and are
@@ -131,7 +131,7 @@ config_looks_intact() {
   file=$1
   [ -s "$file" ] || return 1
   for key in model approval_policy default_permissions; do
-    grep -Eq "^[[:space:]]*$key[[:space:]]*=" "$file" || return 1
+    grep -Eq "^[[:space:]]*${key}[[:space:]]*=" "$file" || return 1
   done
   return 0
 }
@@ -186,34 +186,51 @@ sync_hook_state_to_canonical() {
 }
 
 canonical_home="$HOME/.codex"
-codex_home="/workspaces/.codex-homes/$worktree_name"
+mkdir -p "$canonical_home"
+codex_home="$canonical_home"
 
-if [ ! -d "$codex_home" ]; then
-  mkdir -p "$codex_home"
-  for item in AGENTS.md hooks.json installation_id version.json \
-              herdr-agent-state.sh .personality_migration .sandbox_migration \
-              plugins skills rules; do
-    sync_item "$canonical_home/$item" "$codex_home/$item"
-  done
+if [ "$(stat -f -c %T "$canonical_home")" = nfs ]; then
+  codex_home="/workspaces/.codex-homes/$worktree_name"
+  if [ ! -d "$codex_home" ]; then
+    mkdir -p "$codex_home"
+    for item in hooks.json installation_id version.json \
+                herdr-agent-state.sh .personality_migration .sandbox_migration \
+                plugins skills rules; do
+      sync_item "$canonical_home/$item" "$codex_home/$item"
+    done
+  fi
+  if [ -f "$canonical_home/AGENTS.md" ] && [ ! -L "$codex_home/AGENTS.md" ] &&
+     { [ ! -e "$codex_home/AGENTS.md" ] || [ "$(cat "$codex_home/AGENTS.md")" = '@~/MY_AGENTS.md' ]; }; then
+    ln -sfnT "$canonical_home/AGENTS.md" "$codex_home/AGENTS.md"
+  fi
+  sync_config_to_worktree
+  sync_auth_newer "$canonical_home/auth.json" "$codex_home/auth.json"
 fi
 
-sync_config_to_worktree
-
-sync_auth_newer "$canonical_home/auth.json" "$codex_home/auth.json"
 export CODEX_HOME="$codex_home"
 
-if [ -n "$filesystem_override" ]; then
+if [ -n "$filesystem_override" ] && grep -q '^\[permissions\.repo-git\]' "$codex_home/config.toml" 2>/dev/null; then
+  # The sandbox resolves ~/docs outside the home workspace on EFS.
+  mount=${EFS_MOUNT_POINT:-/efs-mount}
+  if [[ $mount =~ ^/[a-zA-Z0-9_./-]+$ && -L "$HOME/docs" && ! -L "$mount/docs" &&
+        "$HOME/docs" -ef "$mount/docs" ]] && mountpoint -q "$mount"; then
+    set -- -c "permissions.repo-git.workspace_roots.\"$mount/docs\"=true" "$@"
+  fi
   set -- \
     -c 'default_permissions="repo-git"' \
     -c 'check_for_update_on_startup=false' \
     -c "permissions.repo-git.filesystem=$filesystem_override" \
     -c "shell_environment_policy.set={PREK_HOME=\"$PREK_HOME\",npm_config_cache=\"$npm_config_cache\",GOCACHE=\"$GOCACHE\",UV_CACHE_DIR=\"$UV_CACHE_DIR\",YARN_CACHE_FOLDER=\"$YARN_CACHE_FOLDER\"}" \
     "$@"
-else
+elif [ -z "$filesystem_override" ]; then
   set -- \
     --config 'features.fast_mode=true' \
     --config 'service_tier="fast"' \
     "$@"
+fi
+
+if [ "$codex_home" = "$canonical_home" ]; then
+  exec "$codex_binary" "$@"
 fi
 
 status=0
